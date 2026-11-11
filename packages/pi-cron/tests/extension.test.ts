@@ -5,14 +5,20 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Theme } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, visibleWidth } from "@earendil-works/pi-tui";
+import { getNextCronOccurrence } from "../cron.mjs";
 import extension from "../index.ts";
 
-async function until(predicate: () => void, timeout = 6000) {
+async function until(predicate: () => void, timeout = 70000) {
   const start = Date.now();
   while (!predicate()) {
     if (Date.now() - start > timeout) throw new Error("Timed out waiting for cron wake-up");
-    await sleep(10);
+    await sleep(50);
   }
+}
+
+// Cron fires at minute boundaries; busy tests cannot observe the fire, so sleep past it.
+async function sleepUntilNextBoundary() {
+  await sleep(60000 - (Date.now() % 60000) + 1500);
 }
 
 function setup(t: any, branch: any[] = []) {
@@ -46,37 +52,66 @@ function setup(t: any, branch: any[] = []) {
     idle = true;
     handlers.get("session_start")({}, { ...context, sessionManager: { getBranch: () => entries } });
   };
-  return { tools, handlers, renderers, messages, appended, execute, begin, boundary, settle, startSession, setIdle: (value: boolean) => { idle = value; } };
+  return { tools, handlers, renderers, messages, appended, execute, begin, boundary, settle, startSession };
 }
 
 function branchEntry(task: any, op = "create") {
   return { type: "custom", customType: "cron", id: `entry-${task.task_id}-${op}`, parentId: null, timestamp: new Date().toISOString(), data: { op, task } };
 }
 
-test("factory only registers capabilities; schema exposes the Cron contract", t => {
+function liveSnapshot(task_id: string, overrides: any = {}) {
+  const now = Date.now();
+  return {
+    task_id, description: "存活任务", prompt: "继续巡检", cron: "* * * * *", recurring: true, kind: "cron",
+    expires_at: now + 7 * 24 * 3600 * 1000, runs: 2, status: "scheduled",
+    created_at: now - 120000, next_run_at: getNextCronOccurrence("* * * * *", now),
+    last_run_at: now - 61000, ended_at: null, reason: null, ...overrides,
+  };
+}
+
+test("factory only registers capabilities; schema mirrors Claude Code's contract", t => {
   const f = setup(t);
   assert.deepEqual([...f.tools.keys()], ["CronCreate", "CronList", "CronDelete"]);
   assert.deepEqual([...f.handlers.keys()], ["session_start", "session_tree", "before_agent_start", "turn_end", "agent_before_settle", "agent_settled", "session_shutdown"]);
   assert.equal(f.messages.length, 0);
   const schema = f.tools.get("CronCreate").parameters;
-  assert.deepEqual(schema.required, ["description", "prompt"]);
-  assert.equal(schema.properties.description.maxLength, 200);
+  assert.deepEqual(schema.required, ["cron", "prompt"]);
+  assert.equal(schema.properties.recurring.default, true);
   assert.equal(schema.properties.prompt.maxLength, 8000);
   assert.deepEqual(f.tools.get("CronDelete").parameters.required, ["task_id"]);
 });
 
-test("one-shot wakes the idle agent and persists its snapshot", async t => {
+test("CronCreate validates like Claude Code: cron expression required, no names", async t => {
   const f = setup(t);
   f.startSession();
-  const result = await f.execute("CronCreate", { description: "喝水提醒", prompt: "起来喝水，记录到日志", delay_ms: 600 });
+  for (const params of [
+    { prompt: "x" },
+    { cron: "* * * * *" },
+    { cron: "* * * *", prompt: "x" },
+    { cron: "0 9 * * MON", prompt: "x" },
+    { cron: "0 0 L * *", prompt: "x" },
+    { cron: "* * * * *", prompt: "x", delay_ms: 1000 },
+    { cron: "* * * * *", prompt: "x", interval_ms: 1000 },
+    { cron: "* * * * *", prompt: "x", recurring: "yes" },
+    { cron: "* * * * *", prompt: "" },
+  ]) await assert.rejects(f.execute("CronCreate", params), undefined, JSON.stringify(params));
+  const once = await f.execute("CronCreate", { description: "一次", prompt: "do it", cron: "30 14 15 4 *", recurring: false });
+  assert.equal(once.details.kind, "once");
+  assert.equal(once.details.expires_at, null);
+  const repeating = await f.execute("CronCreate", { prompt: "poll it", cron: "*/5 * * * *" });
+  assert.equal(repeating.details.kind, "cron");
+  assert.equal(repeating.details.description, "poll it");
+  assert.ok(repeating.details.expires_at > Date.now());
+});
+
+test("one-shot wakes the idle agent, persists, and auto-deletes", async t => {
+  const f = setup(t);
+  f.startSession();
+  const result = await f.execute("CronCreate", { description: "喝水提醒", prompt: "起来喝水，记录到日志", cron: "* * * * *", recurring: false });
   assert.match(result.content[0].text, /Cron scheduled · task .+ · 喝水提醒/);
-  assert.match(result.content[0].text, /next /);
   assert.equal(result.details.status, "scheduled");
-  assert.equal(result.details.runs, 0);
   assert.equal(f.appended.length, 1);
-  assert.equal(f.appended[0].customType, "cron");
   assert.equal(f.appended[0].data.op, "create");
-  assert.equal(f.appended[0].data.task.task_id, result.details.task_id);
   await until(() => f.messages.length > 0);
   assert.equal(f.messages.length, 1);
   assert.equal(f.messages[0].message.customType, "cron");
@@ -86,42 +121,43 @@ test("one-shot wakes the idle agent and persists its snapshot", async t => {
   assert.deepEqual(f.messages[0].options, { triggerTurn: true, deliverAs: "followUp" });
   const listed = await f.execute("CronList", {});
   assert.match(listed.content[0].text, /completed/);
-  assert.equal(listed.details.tasks.find((task: any) => task.task_id === result.details.task_id).status, "completed");
-  // The post-fire update is persisted so resume restores completion, not a refire.
   assert.ok(f.appended.some(entry => entry.data.op === "update" && entry.data.task.status === "completed"));
+
+  // Renderers stay within width in both themes, including the wake-up message.
+  for (const themeName of ["dark", "light"]) {
+    const definition = JSON.parse(readFileSync(join(process.env.PI_TEST_HOST_DIR!, "dist/modes/interactive/theme", `${themeName}.json`), "utf8"));
+    const resolveColor = (value: string | number): string | number => typeof value === "string" && value in definition.vars ? resolveColor(definition.vars[value]) : value;
+    const colors = Object.fromEntries(Object.entries(definition.colors).map(([key, value]) => [key, resolveColor(value as string)]));
+    const theme = new Theme(colors as any, colors as any, "truecolor", { appearance: themeName as "dark" | "light" });
+    const renderers = [
+      f.tools.get("CronCreate").renderResult(result, { expanded: true }, theme),
+      f.tools.get("CronList").renderResult(listed, { expanded: true }, theme),
+      f.tools.get("CronDelete").renderCall({ task_id: result.details.task_id }, theme),
+      f.renderers.get("cron")(f.messages[0].message, { expanded: true }, theme),
+      f.renderers.get("cron")(f.messages[0].message, {}, theme),
+      f.renderers.get("cron")({ details: { kind: "digest", notifications: [f.messages[0].message.details], omitted: 1 } }, { expanded: true }, theme),
+      f.renderers.get("cron")({ content: "older wake-up" }, {}, theme),
+    ];
+    for (const component of renderers) for (const width of [12, 40, 100]) {
+      component.invalidate();
+      for (const line of component.render(width)) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}`);
+    }
+    assert.match(f.renderers.get("cron")(f.messages[0].message, { expanded: true }, theme).render(150).join("\n"), /起来喝水/);
+  }
 });
 
-test("CronList shows scheduled tasks with next runs; CronDelete cancels silently", async t => {
-  const f = setup(t);
-  f.startSession();
-  const empty = await f.execute("CronList", {});
-  assert.equal(empty.content[0].text, "No cron tasks in this session.");
-  const first = await f.execute("CronCreate", { description: "first", prompt: "do first", delay_ms: 60000 });
-  const second = await f.execute("CronCreate", { description: "second", prompt: "do second", interval_ms: 60000, max_runs: 5 });
-  const listed = await f.execute("CronList", {});
-  assert.match(listed.content[0].text, /first/);
-  assert.match(listed.content[0].text, /second/);
-  assert.equal(listed.details.tasks.filter((task: any) => task.status === "scheduled").length, 2);
-  const removed = await f.execute("CronDelete", { task_id: first.details.task_id });
-  assert.match(removed.content[0].text, /Cron cancelled/);
-  assert.equal(f.messages.length, 0);
-  const after = await f.execute("CronList", {});
-  assert.equal(after.details.tasks.find((task: any) => task.task_id === first.details.task_id).status, "cancelled");
-  assert.equal(after.details.tasks.find((task: any) => task.task_id === second.details.task_id).status, "scheduled");
-  await assert.rejects(f.execute("CronDelete", { task_id: "unknown" }), /not scheduled/);
-  await assert.rejects(f.execute("CronCreate", { description: "bad", prompt: "x" }), /exactly one schedule/);
-});
-
-test("busy firings merge at the turn boundary and preserve other entries", async t => {
+test("busy firings merge at the boundary; aborted and errored boundaries retain", async t => {
   const f = setup(t);
   f.startSession();
   f.begin();
-  await f.execute("CronCreate", { description: "wake one", prompt: "检查构建状态", delay_ms: 600 });
-  await f.execute("CronCreate", { description: "wake two", prompt: "汇报测试结果", delay_ms: 700 });
-  await sleep(1100);
+  await f.execute("CronCreate", { description: "wake one", prompt: "检查构建状态", cron: "* * * * *", recurring: false });
+  await f.execute("CronCreate", { description: "wake two", prompt: "汇报测试结果", cron: "* * * * *", recurring: false });
+  await sleepUntilNextBoundary();
   assert.equal(f.messages.length, 0, "must not enqueue busy follow-ups");
   const prior = { type: "custom", customType: "other", data: 1 };
-  const result = f.boundary("turn_end", { entries: [prior] });
+  assert.equal(f.boundary("turn_end", { outcome: "aborted", entries: [prior] }), undefined);
+  assert.equal(f.boundary("agent_before_settle", { outcome: "error" }), undefined);
+  const result = f.boundary("agent_before_settle", { entries: [prior] });
   assert.equal(result.continue, true);
   assert.equal(result.entries[0], prior);
   assert.equal(result.entries.length, 2);
@@ -131,132 +167,72 @@ test("busy firings merge at the turn boundary and preserve other entries", async
   assert.equal(message.details.notifications.length, 2);
   assert.match(message.content, /检查构建状态/);
   assert.match(message.content, /汇报测试结果/);
-  assert.match(message.content, /your own scheduled task/);
   assert.equal(f.boundary(), undefined, "drained wake-ups must not request another turn");
   f.settle();
-  await sleep(30);
+  await sleep(100);
   assert.equal(f.messages.length, 0);
 });
 
-test("final settlement delivers late wake-ups once and aborted boundaries retain data", async t => {
-  const f = setup(t);
-  f.startSession();
-  f.begin();
-  await f.execute("CronCreate", { description: "late", prompt: "稍后提醒", delay_ms: 600 });
-  await sleep(800);
-  assert.equal(f.boundary("turn_end", { outcome: "aborted" }), undefined);
-  assert.equal(f.boundary("agent_before_settle", { outcome: "error" }), undefined);
-  assert.equal(f.messages.length, 0);
-  const result = f.boundary("agent_before_settle");
-  assert.equal(result.entries.length, 1);
-  assert.equal(result.entries[0].details.kind, "fired");
-  assert.match(result.entries[0].content, /稍后提醒/);
-  assert.equal(f.boundary("agent_before_settle"), undefined);
+test("delete clears pending wake-ups; Escape pauses delivery until another run", async t => {
+  const deleter = setup(t);
+  const escaper = setup(t);
+  deleter.startSession();
+  escaper.startSession();
+  deleter.begin();
+  escaper.begin();
+  const stale = await deleter.execute("CronCreate", { description: "stale", prompt: "过时提醒", cron: "* * * * *" });
+  const paused = await escaper.execute("CronCreate", { description: "paused", prompt: "暂停后提醒", cron: "* * * * *", recurring: false });
+  escaper.settle(true);
+  // Both tasks fire at the same minute boundary; the waits overlap.
+  await sleepUntilNextBoundary();
+  await deleter.execute("CronDelete", { task_id: stale.details.task_id });
+  assert.equal(deleter.boundary(), undefined, "deleted pending wake-ups must not deliver");
+  deleter.settle();
+  assert.equal(deleter.messages.length, 0);
+  assert.equal(escaper.messages.length, 0, "paused wake-ups must not undo Escape");
+  escaper.begin();
+  const result = escaper.boundary();
+  assert.match(result.entries[0].content, /暂停后提醒/);
+  assert.equal((await escaper.execute("CronList", {})).details.tasks.find((task: any) => task.task_id === paused.details.task_id).status, "completed");
+  await assert.rejects(deleter.execute("CronDelete", { task_id: "unknown" }), /not scheduled/);
 });
 
-test("manual delete clears pending wake-ups; Escape pauses until another run", async t => {
+test("session resume restores live tasks and drops expired or outdated ones", async t => {
   const f = setup(t);
-  f.startSession();
-  f.begin();
-  const task = await f.execute("CronCreate", { description: "stale", prompt: "过时提醒", interval_ms: 1000, max_runs: 10 });
-  await sleep(1300);
-  await f.execute("CronDelete", { task_id: task.details.task_id });
-  assert.equal(f.boundary(), undefined);
-  f.settle();
-  assert.equal(f.messages.length, 0);
-
-  f.begin();
-  await f.execute("CronCreate", { description: "paused", prompt: "暂停后提醒", delay_ms: 600 });
-  f.settle(true);
-  await sleep(900);
-  assert.equal(f.messages.length, 0, "later wake-ups must not immediately undo Escape");
-  f.begin();
-  assert.match(f.boundary().entries[0].content, /暂停后提醒/);
-});
-
-test("session resume restores unexpired tasks and drops expired one-shots", async t => {
-  const f = setup(t);
-  const live = {
-    task_id: "live1234", description: "存活任务", prompt: "继续巡检", kind: "interval",
-    interval_ms: 60000, timezone: undefined, max_runs: null, runs: 2,
-    status: "scheduled", created_at: Date.now() - 120000, next_run_at: Date.now() - 1000,
-    last_run_at: Date.now() - 61000, ended_at: null, reason: null,
-  };
-  const expired = {
-    task_id: "dead1234", description: "过期任务", prompt: "过期提醒", kind: "once",
-    delay_ms: 600, timezone: undefined, max_runs: 1, runs: 0,
-    status: "scheduled", created_at: Date.now() - 60000, next_run_at: Date.now() - 1000,
-    last_run_at: null, ended_at: null, reason: null,
-  };
-  f.startSession([branchEntry(live), branchEntry(expired)]);
+  const now = Date.now();
+  f.startSession([
+    branchEntry(liveSnapshot("live1234")),
+    branchEntry(liveSnapshot("dead1234", { recurring: false, kind: "once", runs: 0, next_run_at: now - 1000, expires_at: null, last_run_at: null })),
+    branchEntry(liveSnapshot("old99999", { task_id: "old99999", created_at: now - 8 * 24 * 3600 * 1000, expires_at: now - 24 * 3600 * 1000, runs: 9 })),
+  ]);
   const listed = await f.execute("CronList", {});
-  const liveTask = listed.details.tasks.find((task: any) => task.task_id === "live1234");
-  const deadTask = listed.details.tasks.find((task: any) => task.task_id === "dead1234");
-  assert.equal(liveTask.status, "scheduled");
-  assert.ok(new Date(liveTask.next_run_at).getTime() > Date.now(), "recurring tasks resume on a fresh cadence");
-  assert.equal(deadTask.status, "expired");
-  await sleep(50);
+  const live = listed.details.tasks.find((task: any) => task.task_id === "live1234");
+  assert.equal(live.status, "scheduled");
+  assert.ok(new Date(live.next_run_at).getTime() > Date.now());
+  assert.equal(listed.details.tasks.find((task: any) => task.task_id === "dead1234").status, "expired");
+  const old = listed.details.tasks.find((task: any) => task.task_id === "old99999");
+  assert.equal(old.status, "expired");
+  assert.match(old.reason, /7 days/);
+  await sleep(100);
   assert.equal(f.messages.length, 0, "resume must not fire immediately");
 });
 
 test("branch switch rebuilds timers from the active branch", async t => {
   const f = setup(t);
   f.startSession();
-  await f.execute("CronCreate", { description: "old branch", prompt: "old", delay_ms: 60000 });
+  await f.execute("CronCreate", { description: "old branch", prompt: "old", cron: "* * * * *" });
   assert.equal((await f.execute("CronList", {})).details.tasks.length, 1);
-  const other = {
-    task_id: "branch99", description: "新分支任务", prompt: "new", kind: "once",
-    delay_ms: 60000, timezone: undefined, max_runs: 1, runs: 0,
-    status: "scheduled", created_at: Date.now(), next_run_at: Date.now() + 60000,
-    last_run_at: null, ended_at: null, reason: null,
-  };
+  const other = liveSnapshot("branch99", { description: "新分支任务", prompt: "new" });
   f.handlers.get("session_tree")({}, { cwd: process.cwd(), isIdle: () => true, sessionManager: { getBranch: () => [branchEntry(other)] } });
-  const listed = await f.execute("CronList", {});
-  assert.deepEqual(listed.details.tasks.map((task: any) => task.task_id), ["branch99"]);
+  assert.deepEqual((await f.execute("CronList", {})).details.tasks.map((task: any) => task.task_id), ["branch99"]);
 });
 
 test("shutdown suppresses pending wake-ups and rejects new work from the old runtime", async t => {
   const f = setup(t);
   f.startSession();
-  await f.execute("CronCreate", { description: "closing", prompt: "关闭前", delay_ms: 600 });
+  await f.execute("CronCreate", { description: "closing", prompt: "关闭前", cron: "* * * * *", recurring: false });
   f.handlers.get("session_shutdown")();
-  await sleep(900);
+  await sleep(1200);
   assert.equal(f.messages.length, 0);
-  await assert.rejects(f.execute("CronCreate", { description: "late", prompt: "x", delay_ms: 600 }), /session has ended/);
-});
-
-test("renderers support narrow widths, Chinese labels, expansion, and both themes", async t => {
-  const f = setup(t);
-  f.startSession();
-  const result = await f.execute("CronCreate", { description: "演示：每小时喝水提醒", prompt: "起来喝水\n记录健康日志", delay_ms: 600 });
-  await until(() => f.messages.length > 0);
-  for (const themeName of ["dark", "light"]) {
-    const definition = JSON.parse(readFileSync(join(process.env.PI_TEST_HOST_DIR!, "dist/modes/interactive/theme", `${themeName}.json`), "utf8"));
-    const resolveColor = (value: string | number): string | number => typeof value === "string" && value in definition.vars ? resolveColor(definition.vars[value]) : value;
-    const colors = Object.fromEntries(Object.entries(definition.colors).map(([key, value]) => [key, resolveColor(value as string)]));
-    const theme = new Theme(colors as any, colors as any, "truecolor", { appearance: themeName as "dark" | "light" });
-    const create = f.tools.get("CronCreate");
-    const list = f.tools.get("CronList");
-    const remove = f.tools.get("CronDelete");
-    const renderers = [
-      create.renderCall({ description: result.details.description }, theme),
-      create.renderResult(result, { expanded: false }, theme),
-      create.renderResult(result, { expanded: true }, theme),
-      create.renderResult({ content: [{ type: "text", text: "error" }] }, {}, theme),
-      create.renderResult({}, { isPartial: true }, theme),
-      list.renderCall({}, theme),
-      list.renderResult(await f.execute("CronList", {}), { expanded: true }, theme),
-      remove.renderCall({ task_id: result.details.task_id }, theme),
-      ...f.messages.map(item => f.renderers.get("cron")(item.message, { expanded: true }, theme)),
-      f.renderers.get("cron")(f.messages[0].message, {}, theme),
-      f.renderers.get("cron")({ details: { kind: "digest", notifications: [f.messages[0].message.details], omitted: 1 } }, { expanded: true }, theme),
-      f.renderers.get("cron")({ content: "older wake-up" }, {}, theme),
-    ];
-    for (const component of renderers) for (const width of [12, 40, 100]) {
-      component.invalidate();
-      for (const line of component.render(width)) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}`);
-    }
-    assert.match(create.renderResult(result, {}, theme).render(150).join("\n"), /Cron scheduled/);
-    assert.match(f.renderers.get("cron")(f.messages[0].message, { expanded: true }, theme).render(150).join("\n"), /起来喝水/);
-  }
+  await assert.rejects(f.execute("CronCreate", { cron: "* * * * *", prompt: "x" }), /session has ended/);
 });

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 import {
   CronManager,
   LIMITS,
@@ -13,57 +12,59 @@ import {
   validateCronCreate,
 } from "../cron.mjs";
 
-async function until(predicate, timeout = 5000) {
-  const start = Date.now();
-  while (!predicate()) {
-    if (Date.now() - start > timeout) throw new Error("Timed out waiting for cron");
-    await sleep(10);
-  }
-}
+// Fixed local minute used across tests: 2026-05-10 12:34:00 local time.
+const T0 = new Date(2026, 4, 10, 12, 34, 0).getTime();
+const MIN = 60000;
+const DAY = 24 * 3600 * 1000;
 
-function fixture(t, options = {}) {
+function fixture(t, { now = T0, limits } = {}) {
+  let current = now;
   const messages = [];
-  const manager = new CronManager({ notify: event => messages.push(event), ...options });
+  const manager = new CronManager({ notify: event => messages.push(event), now: () => current, ...(limits ? { limits } : {}) });
   t.after(() => manager.shutdown());
-  return { manager, messages };
+  return {
+    manager, messages,
+    now: () => current,
+    setNow: value => { current = value; },
+    // Advance the fake clock and run the 1-second scheduler check, like the ticker would.
+    advance: ms => { current += ms; manager.poll(); },
+  };
 }
 
-test("validation happens before any timer side effects", t => {
+test("validation requires cron and prompt, mirrors Claude Code's contract", t => {
   const f = fixture(t);
-  const base = { description: "提醒", prompt: "做事" };
-  assert.equal(validateCronCreate({ ...base, delay_ms: 60000 }).max_runs, 1);
-  assert.equal(validateCronCreate({ ...base, interval_ms: 60000 }).max_runs, null);
-  assert.equal(validateCronCreate({ ...base, interval_ms: 60000, max_runs: 3 }).max_runs, 3);
+  const created = validateCronCreate({ cron: "* * * * *", prompt: "做事" }, T0);
+  assert.equal(created.recurring, true);
+  assert.equal(created.kind, "cron");
+  assert.equal(created.description, "做事");
+  assert.equal(created.expires_at, T0 + LIMITS.recurringTtlMs);
+  assert.equal(created.next_run_at, T0 + MIN);
+  const once = validateCronCreate({ cron: "30 14 15 4 *", prompt: "x", recurring: false }, T0);
+  assert.equal(once.kind, "once");
+  assert.equal(once.expires_at, null);
+  assert.equal(validateCronCreate({ description: " 提醒 ", cron: "* * * * *", prompt: "x" }, T0).description, "提醒");
   for (const input of [
     {},
-    { ...base },
-    { ...base, delay_ms: 1000, interval_ms: 1000 },
-    { ...base, run_at: new Date(Date.now() + 60000).toISOString(), cron: "* * * * *" },
-    { description: "", prompt: "x", delay_ms: 1000 },
-    { description: "bad\nline", prompt: "x", delay_ms: 1000 },
-    { description: "a".repeat(201), prompt: "x", delay_ms: 1000 },
-    { description: "x", prompt: "", delay_ms: 1000 },
-    { description: "x", prompt: "   ", delay_ms: 1000 },
-    { description: "x", prompt: "a".repeat(8001), delay_ms: 1000 },
-    { ...base, delay_ms: 499 },
-    { ...base, delay_ms: 1000.5 },
-    { ...base, delay_ms: NaN },
-    { ...base, delay_ms: LIMITS.maxDelayMs + 1 },
-    { ...base, interval_ms: 999 },
-    { ...base, interval_ms: LIMITS.maxIntervalMs + 1 },
-    { ...base, run_at: "not a date", },
-    { ...base, run_at: new Date(Date.now() - 60000).toISOString() },
-    { ...base, cron: "* * * *" },
-    { ...base, cron: "* * * * * *" },
-    { ...base, cron: "61 * * * *" },
-    { ...base, cron: "*/0 * * * *" },
-    { ...base, cron: "JAN * * * *" },
-    { ...base, cron: "* * * *", extra: 1 },
-    { ...base, delay_ms: 1000, extra: 1 },
-    { ...base, delay_ms: 1000, timezone: "Mars/Olympus" },
-    { ...base, delay_ms: 1000, max_runs: 0 },
-    { ...base, delay_ms: 1000, max_runs: 1001 },
-    { ...base, delay_ms: 1000, max_runs: 1.5 },
+    { cron: "* * * * *" },
+    { prompt: "x" },
+    { cron: "* * * * *", prompt: "x", recurring: "yes" },
+    { cron: "* * * *", prompt: "x" },
+    { cron: "* * * * * *", prompt: "x" },
+    { cron: "61 * * * *", prompt: "x" },
+    { cron: "*/0 * * * *", prompt: "x" },
+    { cron: "0 0 * * MON", prompt: "x" },
+    { cron: "0 0 * JAN *", prompt: "x" },
+    { cron: "0 0 L * *", prompt: "x" },
+    { cron: "0 0 ? * *", prompt: "x" },
+    { cron: "5-2 * * * *", prompt: "x" },
+    { cron: "* * * * *", prompt: "" },
+    { cron: "* * * * *", prompt: "   " },
+    { cron: "* * * * *", prompt: "a".repeat(8001) },
+    { description: "", cron: "* * * * *", prompt: "x" },
+    { description: "bad\nline", cron: "* * * * *", prompt: "x" },
+    { description: "a".repeat(201), cron: "* * * * *", prompt: "x" },
+    { cron: "* * * * *", prompt: "x", extra: 1 },
+    { cron: "* * * * *", prompt: "x", delay_ms: 1000 },
     "string",
     null,
   ]) assert.throws(() => f.manager.create(input), undefined, JSON.stringify(input));
@@ -71,24 +72,23 @@ test("validation happens before any timer side effects", t => {
   assert.equal(f.manager.history.size, 0);
 });
 
-test("cron fields support lists, ranges, steps, and names", () => {
+test("cron fields support lists, ranges, and steps; day 7 is Sunday", () => {
   const every = parseCron("* * * * *");
   assert.ok(every.minute.has(0) && every.minute.has(59) && every.domIsStar && every.dowIsStar);
-  const workdays = parseCron("0 9 * * MON-FRI");
-  assert.ok(workdays.minute.has(0) && !workdays.minute.has(1));
-  assert.ok(workdays.dow.has(1) && workdays.dow.has(5) && !workdays.dow.has(0) && !workdays.dow.has(6));
+  const workdays = parseCron("0 9 * * 1-5");
+  assert.ok(workdays.hour.has(9) && workdays.dow.has(1) && workdays.dow.has(5));
+  assert.ok(!workdays.dow.has(0) && !workdays.dow.has(6));
   assert.equal(workdays.dowIsStar, false);
-  assert.ok(parseCron("*/15 0 * JAN,MAR mon").month.has(1) && parseCron("*/15 0 * JAN,MAR mon").month.has(3));
+  assert.ok(parseCron("*/15 0 * 1,3 *").month.has(1) && parseCron("*/15 0 * 1,3 *").month.has(3));
   assert.ok(parseCron("0 0 * * 7").dow.has(0));
-  assert.throws(() => parseCron("0 0 30 2 *x*"), /Invalid|range|value/);
-  assert.throws(() => parseCron("5-2 * * * *"), /exceeds/);
-  assert.throws(() => parseCron("* * * *"), /5 fields/);
+  assert.ok(!parseCron("0 0 * * 7").dow.has(7));
+  assert.throws(() => parseCron("0 0 30 2 *x*"), /numbers only/);
   assert.equal(safeText("ok\x1b[31mX\x1b[0m"), "okX");
   assert.equal(formatDuration(90000), "1m 30s");
 });
 
 test("cron matching follows the day-of-month/day-of-week OR rule", () => {
-  const both = parseCron("0 0 1 * MON");
+  const both = parseCron("0 0 1 * 1");
   assert.equal(matchesCron(both, { minute: 0, hour: 0, dom: 1, month: 5, dow: 2 }), true);
   assert.equal(matchesCron(both, { minute: 0, hour: 0, dom: 2, month: 5, dow: 1 }), true);
   assert.equal(matchesCron(both, { minute: 0, hour: 0, dom: 2, month: 5, dow: 2 }), false);
@@ -97,30 +97,24 @@ test("cron matching follows the day-of-month/day-of-week OR rule", () => {
   assert.equal(matchesCron(domOnly, { minute: 0, hour: 0, dom: 16, month: 5, dow: 2 }), false);
 });
 
-test("next cron occurrence is the coming minute for every-minute schedules", () => {
-  const from = Date.UTC(2026, 4, 10, 12, 34, 45);
-  const next = getNextCronOccurrence("* * * * *", from);
-  assert.equal(next, Date.UTC(2026, 4, 10, 12, 35, 0));
-  const nine = getNextCronOccurrence("0 9 * * *", Date.UTC(2026, 4, 10, 12, 0, 0), "UTC");
-  assert.equal(nine, Date.UTC(2026, 4, 11, 9, 0, 0));
-  const monday = getNextCronOccurrence("0 0 * * MON", Date.UTC(2026, 4, 13, 0, 0, 0), "UTC");
-  assert.equal(new Date(monday).getUTCDay(), 1);
-  assert.throws(() => getNextCronOccurrence("0 0 30 2 *", from), /no occurrence/);
-  // Timezone-aware lookup returns a valid future timestamp.
-  const tzNext = getNextCronOccurrence("0 9 * * *", from, "Asia/Shanghai");
-  assert.ok(tzNext > from);
-  const parts = getCronParts(tzNext, "Asia/Shanghai");
+test("next occurrence is the coming minute boundary in local time", () => {
+  assert.equal(getNextCronOccurrence("* * * * *", T0), T0 + MIN);
+  const nine = getNextCronOccurrence("0 9 * * *", T0);
+  const parts = getCronParts(nine);
   assert.equal(parts.hour, 9);
   assert.equal(parts.minute, 0);
+  assert.ok(nine > T0 && nine <= T0 + DAY);
+  const monday = getNextCronOccurrence("0 0 * * 1", new Date(2026, 4, 13, 12, 0, 0).getTime());
+  assert.equal(getCronParts(monday).dow, 1);
+  assert.throws(() => getNextCronOccurrence("0 0 30 2 *", T0), /no occurrence/);
 });
 
-test("one-shot delay fires once with the prompt and completes", async t => {
+test("one-shot fires once at the next occurrence, then auto-deletes", t => {
   const f = fixture(t);
-  const task = f.manager.create({ description: "一次提醒", prompt: "起来喝水", delay_ms: 600 });
+  const task = f.manager.create({ description: "一次提醒", prompt: "起来喝水", cron: "* * * * *", recurring: false });
   assert.match(task.task_id, /^[0-9a-f-]{8}$/);
   assert.equal(task.status, "scheduled");
-  assert.ok(task.next_run_at > Date.now());
-  await until(() => f.messages.length > 0);
+  f.advance(MIN);
   assert.equal(f.messages.length, 1);
   const event = f.messages[0];
   assert.equal(event.kind, "fired");
@@ -128,48 +122,59 @@ test("one-shot delay fires once with the prompt and completes", async t => {
   assert.equal(event.prompt, "起来喝水");
   assert.equal(event.run_index, 1);
   assert.equal(event.status, "completed");
+  assert.equal(event.final, false);
   const done = f.manager.get(task.task_id);
   assert.equal(done.status, "completed");
   assert.equal(done.runs, 1);
-  await sleep(300);
+  f.advance(10 * MIN);
   assert.equal(f.messages.length, 1, "one-shot must not refire");
 });
 
-test("run_at one-shot fires and interval repeats until max_runs", async t => {
+test("recurring tasks reschedule from each fire time without catching up", t => {
   const f = fixture(t);
-  const once = f.manager.create({ description: "at", prompt: "at-prompt", run_at: new Date(Date.now() + 600).toISOString() });
-  assert.ok(once.run_at);
-  await until(() => f.messages.some(m => m.task_id === once.task_id));
-  assert.equal(f.manager.get(once.task_id).status, "completed");
-
-  const g = fixture(t);
-  const repeating = g.manager.create({ description: "每轮", prompt: "tick", interval_ms: 1000, max_runs: 2 });
-  await until(() => g.messages.length >= 2);
-  assert.deepEqual(g.messages.map(m => m.run_index), [1, 2]);
-  assert.equal(g.manager.get(repeating.task_id).status, "completed");
-  await sleep(1300);
-  assert.equal(g.messages.length, 2, "max_runs must stop the schedule");
-});
-
-test("cron expression schedules the next minute boundary and fires", async t => {
-  const f = fixture(t);
-  const task = f.manager.create({ description: "每分钟", prompt: "cron-tick", cron: "* * * * *", max_runs: 1 });
-  assert.equal(task.next_run_at % 60000, 0);
-  assert.ok(task.next_run_at > Date.now() && task.next_run_at <= Date.now() + 61000);
-  // Simulate the timer expiring instead of waiting for the wall-clock minute.
-  f.manager.fire(task.task_id);
-  await until(() => f.messages.length > 0);
-  assert.equal(f.messages[0].prompt, "cron-tick");
+  const task = f.manager.create({ description: "每轮", prompt: "tick", cron: "* * * * *" });
+  // Jump three intervals at once: a single fire, no burst.
+  f.advance(3 * MIN);
+  assert.equal(f.messages.length, 1);
   assert.equal(f.messages[0].run_index, 1);
-  assert.equal(f.manager.get(task.task_id).status, "completed");
+  const rescheduled = f.manager.get(task.task_id);
+  assert.equal(rescheduled.status, "scheduled");
+  assert.ok(rescheduled.next_run_at > f.now());
+  assert.ok(rescheduled.next_run_at <= f.now() + MIN);
+  f.advance(MIN);
+  assert.equal(f.messages.length, 2);
+  assert.equal(f.messages[1].run_index, 2);
 });
 
-test("delete cancels silently and unknown IDs fail", async t => {
+test("recurring tasks run one final time at the 7-day expiry, then delete", t => {
   const f = fixture(t);
-  const task = f.manager.create({ description: "可取消", prompt: "x", delay_ms: 600 });
+  const task = f.manager.create({ description: "巡检", prompt: "tick", cron: "* * * * *" });
+  assert.equal(task.expires_at, T0 + 7 * DAY);
+  // A normal fire just before expiry reschedules as usual.
+  f.setNow(T0 + 7 * DAY - MIN);
+  f.manager.poll();
+  assert.equal(f.messages.length, 1);
+  assert.equal(f.messages[0].final, false);
+  assert.equal(f.manager.get(task.task_id).status, "scheduled");
+  // Crossing the expiry runs once more, then the task is gone.
+  f.setNow(T0 + 7 * DAY);
+  f.manager.poll();
+  assert.equal(f.messages.length, 2);
+  assert.equal(f.messages[1].final, true);
+  assert.equal(f.messages[1].status, "expired");
+  const done = f.manager.get(task.task_id);
+  assert.equal(done.status, "expired");
+  assert.match(done.reason, /7 days/);
+  f.advance(DAY);
+  assert.equal(f.messages.length, 2);
+});
+
+test("delete cancels silently and unknown IDs fail", t => {
+  const f = fixture(t);
+  const task = f.manager.create({ description: "可取消", prompt: "x", cron: "* * * * *" });
   const removed = f.manager.delete(task.task_id);
   assert.equal(removed.status, "cancelled");
-  await sleep(900);
+  f.advance(10 * MIN);
   assert.equal(f.messages.length, 0);
   assert.throws(() => f.manager.delete(task.task_id), /not scheduled/);
   assert.throws(() => f.manager.delete("unknown"), /not scheduled/);
@@ -177,10 +182,10 @@ test("delete cancels silently and unknown IDs fail", async t => {
 
 test("list keeps active first and bounds history", t => {
   const f = fixture(t, { limits: { maxHistory: 2 } });
-  const keep = f.manager.create({ description: "active", prompt: "x", delay_ms: 60000 });
+  const keep = f.manager.create({ description: "active", prompt: "x", cron: "* * * * *" });
   const finished = [];
   for (const description of ["one", "two", "three"]) {
-    const task = f.manager.create({ description, prompt: "x", delay_ms: 60000 });
+    const task = f.manager.create({ description, prompt: "x", cron: "* * * * *" });
     finished.push(f.manager.delete(task.task_id).task_id);
   }
   const listed = f.manager.list().map(task => task.task_id);
@@ -190,38 +195,43 @@ test("list keeps active first and bounds history", t => {
 
 test("active cap rejects before arming new timers", t => {
   const f = fixture(t, { limits: { maxActive: 1 } });
-  f.manager.create({ description: "first", prompt: "x", delay_ms: 60000 });
-  assert.throws(() => f.manager.create({ description: "second", prompt: "x", delay_ms: 60000 }), /At most 1/);
+  f.manager.create({ description: "first", prompt: "x", cron: "* * * * *" });
+  assert.throws(() => f.manager.create({ description: "second", prompt: "x", cron: "* * * * *" }), /At most 1/);
 });
 
-test("restore reschedules recurring tasks but expires past one-shots", async t => {
+test("restore reschedules live tasks but expires past and outdated ones", t => {
   const f = fixture(t);
-  const live = f.manager.create({ description: "interval", prompt: "tick", interval_ms: 60000 });
-  const expiredSnapshot = {
-    ...live, task_id: "deadbeef", kind: "once", run_at: undefined, delay_ms: 600,
-    status: "scheduled", runs: 0, next_run_at: Date.now() - 1000,
-    created_at: Date.now() - 60000, last_run_at: null, ended_at: null, reason: null,
-  };
+  const live = f.manager.create({ description: "存活", prompt: "tick", cron: "* * * * *" });
   const g = fixture(t);
   const resumed = g.manager.restore({ ...live });
   assert.equal(resumed.status, "scheduled");
-  assert.ok(resumed.next_run_at > Date.now());
-  assert.ok(resumed.next_run_at <= Date.now() + 60000);
-  const expired = g.manager.restore(expiredSnapshot);
+  assert.ok(resumed.next_run_at > T0 && resumed.next_run_at <= T0 + MIN);
+  g.advance(2 * MIN);
+  assert.equal(g.messages.length, 1, "restored recurring tasks fire");
+
+  const expiredOnce = { ...live, task_id: "deadbeef", recurring: false, kind: "once", runs: 0, status: "scheduled", next_run_at: T0 - 1000, last_run_at: null, ended_at: null, reason: null };
+  assert.equal(g.manager.restore(expiredOnce).status, "expired");
+  const oldRecurring = { ...live, task_id: "oldold12", created_at: T0 - 8 * DAY, expires_at: T0 - DAY, next_run_at: T0 + MIN, runs: 5, status: "scheduled", last_run_at: T0 - MIN, ended_at: null, reason: null };
+  const expired = g.manager.restore(oldRecurring);
   assert.equal(expired.status, "expired");
-  await sleep(50);
-  assert.equal(g.messages.length, 0, "restore must not fire immediately");
-  const done = { ...live, task_id: "donedone", status: "completed", ended_at: Date.now(), reason: "ran" };
+  assert.match(expired.reason, /7 days/);
+  const done = { ...live, task_id: "donedone", status: "completed", ended_at: T0, reason: "ran" };
   assert.equal(g.manager.restore(done).status, "completed");
+  const before = g.messages.length;
+  g.advance(10 * MIN);
+  assert.equal(g.messages.length, before + 1, "only the live restored task fires; expired ones never do");
+  assert.equal(g.messages.at(-1).task_id, live.task_id);
+  assert.throws(() => g.manager.restore({ task_id: "bogus" }), /Invalid cron snapshot/);
+  assert.throws(() => g.manager.restore({ ...live, task_id: "badcron1", cron: "MON * * * *" }), /Invalid cron snapshot/);
 });
 
-test("shutdown clears timers and rejects new work", async t => {
+test("shutdown clears timers and rejects new work", t => {
   const f = fixture(t);
-  f.manager.create({ description: "closing", prompt: "x", delay_ms: 600 });
+  f.manager.create({ description: "closing", prompt: "x", cron: "* * * * *" });
+  assert.ok(f.manager.ticker);
   f.manager.shutdown();
   f.manager.shutdown();
-  await sleep(800);
-  assert.equal(f.messages.length, 0);
+  assert.equal(f.manager.ticker, undefined);
   assert.deepEqual(f.manager.list(), []);
-  assert.throws(() => f.manager.create({ description: "late", prompt: "x", delay_ms: 600 }), /session has ended/);
+  assert.throws(() => f.manager.create({ description: "late", prompt: "x", cron: "* * * * *" }), /session has ended/);
 });

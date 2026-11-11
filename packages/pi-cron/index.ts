@@ -5,14 +5,10 @@ import { CRON_ENTRY_TYPE, CronManager, describeSchedule, formatDuration, safeTex
 import { CronNotifications } from "./notifications.mjs";
 
 const cronCreateParameters = Type.Object({
-  description: Type.String({ minLength: 1, maxLength: 200, description: "Short single-line label shown in every wake-up." }),
-  prompt: Type.String({ minLength: 1, maxLength: 8000, description: "Self-contained instruction the agent must follow when woken. Include all context needed." }),
-  run_at: Type.Optional(Type.String({ description: "One-shot ISO 8601 datetime. Must be in the future. Mutually exclusive with delay_ms, interval_ms, cron." })),
-  delay_ms: Type.Optional(Type.Number({ description: "One-shot delay in milliseconds, 500 to 2592000000. Mutually exclusive with run_at, interval_ms, cron." })),
-  interval_ms: Type.Optional(Type.Number({ description: "Recurring interval in milliseconds, 1000 to 2592000000. Mutually exclusive with run_at, delay_ms, cron." })),
-  cron: Type.Optional(Type.String({ description: 'Recurring 5-field cron expression, e.g. "0 9 * * MON". Mutually exclusive with run_at, delay_ms, interval_ms.' })),
-  timezone: Type.Optional(Type.String({ description: "IANA timezone for run_at/cron, e.g. Asia/Shanghai. Defaults to system local time." })),
-  max_runs: Type.Optional(Type.Number({ description: "Stop after this many runs, 1 to 1000. One-shot tasks always run once. Recurring tasks repeat forever unless capped." })),
+  description: Type.Optional(Type.String({ minLength: 1, maxLength: 200, description: "Short single-line label shown in every wake-up. Defaults to the prompt's first line." })),
+  cron: Type.String({ description: 'Standard 5-field cron expression in local time: "minute hour day-of-month month day-of-week", e.g. "*/5 * * * *" or "0 9 * * 1-5". Wildcards, lists, ranges, and steps only: no names and no L, W, or ?.' }),
+  prompt: Type.String({ minLength: 1, maxLength: 8000, description: "Self-contained instruction the agent must follow when woken. Include every file path, command, and acceptance check the woken run needs." }),
+  recurring: Type.Optional(Type.Boolean({ default: true, description: "True for a recurring task (7-day expiry), false for a one-shot reminder that auto-deletes after running once." })),
 }, { additionalProperties: false });
 
 const cronListParameters = Type.Object({}, { additionalProperties: false });
@@ -48,15 +44,20 @@ function replayCronState(ctx: ExtensionContext, manager: CronManager) {
   }
 }
 
+function firstLine(prompt: string): string {
+  return safeText(String(prompt).split("\n")[0]).slice(0, 120);
+}
+
 function formatTask(task: any): string {
-  const runs = task.max_runs ? `${task.runs}/${task.max_runs}` : `${task.runs}/∞`;
-  if (task.status === "scheduled" && task.next_run_at) {
+  const label = task.description || firstLine(task.prompt);
+  if (task.status === "scheduled") {
     const remain = Math.max(0, task.next_run_at - Date.now());
-    return `${task.task_id} · scheduled · next ${new Date(task.next_run_at).toISOString()} (in ${formatDuration(remain)}) · runs ${runs} · ${task.description} · ${describeSchedule(task)}`;
+    const expiry = task.recurring && task.expires_at ? ` · expires ${new Date(task.expires_at).toISOString().slice(0, 10)}` : "";
+    return `${task.task_id} · scheduled · next ${new Date(task.next_run_at).toISOString()} (in ${formatDuration(remain)}) · runs ${task.runs} · ${describeSchedule(task)}${expiry} · ${label}`;
   }
   const when = task.ended_at ? ` · ended ${new Date(task.ended_at).toISOString()}` : "";
   const reason = task.reason ? ` · ${task.reason}` : "";
-  return `${task.task_id} · ${task.status}${when} · runs ${runs} · ${task.description}${reason}`;
+  return `${task.task_id} · ${task.status}${when} · runs ${task.runs} · ${label}${reason}`;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -67,6 +68,8 @@ export default function (pi: ExtensionAPI) {
   let paused = false;
   let delivery: ReturnType<typeof setTimeout> | undefined;
   const cancelDelivery = () => { clearTimeout(delivery); delivery = undefined; };
+  // Waking the agent is appending a message to this session: idle runs start
+  // immediately, busy runs merge the message at the next turn boundary.
   const scheduleDelivery = () => {
     if (delivery || !notifications.size || busy || paused || !context?.isIdle()) return;
     delivery = setTimeout(() => {
@@ -123,7 +126,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "CronCreate",
     label: "CronCreate",
-    description: "Schedules a recurring or one-shot prompt within the current session; the prompt wakes the agent when it fires. Tasks are session-scoped and restored on --resume or --continue if unexpired. Provide exactly one of run_at, delay_ms, interval_ms, or cron. Keep prompts self-contained: include every file path, command, and acceptance check the woken run needs. Each wake-up starts a new model request and may cost money, so prefer sparse schedules and set max_runs for recurring tasks. At most 32 scheduled tasks. CronDelete stops silently and clears pending wake-ups.",
+    description: "Schedules a recurring or one-shot prompt within the current session; each firing appends the prompt as a message that wakes the agent. Tasks are session-scoped and restored on --resume or --continue if unexpired. Convert natural-language times to a 5-field cron expression in local time. One-shot reminders use recurring=false with a pinned datetime (e.g. \"30 14 15 4 *\") and auto-delete after running. Recurring tasks fire at the next matching minute, never catch up missed fires, and expire 7 days after creation with one final run. Fires while the agent is busy wait for the current turn to end. At most 50 scheduled tasks. Each wake-up starts a new model request and may cost money, so prefer sparse schedules. CronDelete stops silently and clears pending wake-ups.",
     parameters: cronCreateParameters,
     async execute(_id, params, _signal, _update, ctx) {
       const snapshot = manager.create(params);
@@ -133,15 +136,13 @@ export default function (pi: ExtensionAPI) {
       } catch {
         // Ephemeral sessions still schedule for their lifetime.
       }
-      const next = new Date(snapshot.next_run_at).toISOString();
-      const cap = snapshot.max_runs ? ` · max ${snapshot.max_runs} runs` : "";
       return {
-        content: [{ type: "text", text: `Cron scheduled · task ${snapshot.task_id} · ${snapshot.description} · ${describeSchedule(snapshot)} · next ${next}${cap}` }],
+        content: [{ type: "text", text: `Cron scheduled · task ${snapshot.task_id} · ${snapshot.description} · ${describeSchedule(snapshot)}` }],
         details: snapshot,
       };
     },
     renderCall(args, theme) {
-      return new Text(theme.fg("toolTitle", theme.bold("CronCreate")) + `(${safeText(args.description ?? "")})`, 0, 0);
+      return new Text(theme.fg("toolTitle", theme.bold("CronCreate")) + `(${safeText(args.description ?? args.cron ?? "")})`, 0, 0);
     },
     renderResult(result, { expanded, isPartial }, theme) {
       if (isPartial) return new Text(theme.fg("muted", "Scheduling..."), 0, 0);
@@ -180,7 +181,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "CronDelete",
     label: "CronDelete",
-    description: "Cancels a session-scoped scheduled task by its task_id. Clears its pending wake-ups without triggering the agent. Already finished or unknown IDs are an error.",
+    description: "Cancels a session-scoped scheduled task by its task_id. Clears its pending wake-ups without waking the agent. Already finished or unknown IDs are an error.",
     parameters: cronDeleteParameters,
     async execute(_id, { task_id }) {
       const snapshot = manager.delete(task_id);
@@ -202,15 +203,17 @@ export default function (pi: ExtensionAPI) {
     if (!details) return new Text(safeText(typeof message.content === "string" ? message.content : "Cron wake-up"), 0, 0);
     const render = (item: any) => {
       const last = item.runs?.at(-1);
-      let text = `${theme.fg("accent", "●")} Cron ${JSON.stringify(safeText(item.description))} · run ${last?.run_index ?? item.run_index ?? "?"}${item.max_runs ? `/${item.max_runs}` : ""}`;
+      const run = last?.run_index ?? item.run_index ?? "?";
+      let text = `${theme.fg("accent", "●")} Cron ${JSON.stringify(safeText(item.description ?? firstLine(item.prompt ?? "")))} · run ${run}${item.recurring === false ? " (one-shot)" : ""}`;
       if (expanded) {
-        text += `\n${theme.fg("muted", `task ${item.task_id} · scheduled ${item.runs?.[0] ? new Date(item.runs[0].scheduled_at).toISOString() : "unknown"} · fired ${last ? new Date(last.fired_at).toISOString() : "unknown"}`)}`;
+        text += `\n${theme.fg("muted", `task ${item.task_id} · cron ${item.cron ?? "unknown"} · fired ${last ? new Date(last.fired_at).toISOString() : "unknown"}`)}`;
         if (item.next_run_at && item.status === "scheduled") text += `\n${theme.fg("muted", `next run ${new Date(item.next_run_at).toISOString()}`)}`;
+        if (last?.final) text += `\n${theme.fg("dim", "[final run: 7-day expiry reached]")}`;
         text += `\n${safeText(item.prompt ?? "")}`;
         if (item.prompt_truncated) text += `\n${theme.fg("dim", "[prompt truncated in this digest]")}`;
       } else {
-        const firstLine = safeText(String(item.prompt ?? "").split("\n")[0]).slice(0, 120);
-        if (firstLine) text += theme.fg("muted", ` · ${firstLine}`);
+        const line = firstLine(item.prompt ?? "");
+        if (line) text += theme.fg("muted", ` · ${line}`);
       }
       return text;
     };

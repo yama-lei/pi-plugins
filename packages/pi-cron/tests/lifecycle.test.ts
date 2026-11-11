@@ -65,14 +65,40 @@ async function fixture(t: any, respond: (request: number, context: any) => Promi
 
 const tool = (id: string, arguments_: any, name = "CronCreate") => ({ type: "toolCall", id, name, arguments: arguments_ });
 const done = [{ type: "text", text: "done" }];
+const oneShot = (description: string, prompt: string) => ({ description, cron: "* * * * *", prompt, recurring: false });
 
 // These tests run the real Pi session and extension runner with an in-process,
-// scripted provider. No external model, credentials, or resource installation.
-test("real Pi delivers a busy cron firing as one boundary continuation without queued follow-ups", async t => {
+// scripted provider. Cron fires at minute boundaries, so each test waits for
+// the next one. No external model, credentials, or resource installation.
+test("real Pi wakes once for an idle cron firing and delivers the prompt", async t => {
   let deliveredContext = "";
   const f = await fixture(t, async (request, context) => {
-    if (request === 1) return [tool("reminder", { description: "喝水提醒", prompt: "起来喝水，记录到日志", delay_ms: 600 })];
-    if (request === 2) { await sleep(1200); return done; }
+    if (request === 1) return [tool("late", oneShot("稍后提醒", "检查构建状态"))];
+    if (request > 3) throw new Error(`Unexpected request ${request}`);
+    if (request === 3) deliveredContext = JSON.stringify(context);
+    return done;
+  });
+  await f.session.prompt("schedule a reminder");
+  assert.equal(f.requests(), 2);
+  const deadline = Date.now() + 90000;
+  while (f.settlements() < 2 && Date.now() < deadline) await sleep(100);
+  assert.equal(f.settlements(), 2);
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.requests(), 3, "idle firing wakes the agent exactly once");
+  const notices = f.session.messages.filter((message: any) => message.customType === "cron") as any[];
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].details.kind, "fired");
+  assert.match(notices[0].content, /检查构建状态/);
+  assert.match(deliveredContext, /检查构建状态/);
+  assert.equal(f.session.agent.hasQueuedMessages(), false);
+}, { timeout: 120000 });
+
+test("real Pi delivers a busy cron firing as one boundary continuation", async t => {
+  let deliveredContext = "";
+  const f = await fixture(t, async (request, context) => {
+    if (request === 1) return [tool("reminder", oneShot("喝水提醒", "起来喝水，记录到日志"))];
+    // Stay inside this turn past the next minute boundary so the firing merges.
+    if (request === 2) { await sleep(60000 - (Date.now() % 60000) + 2000); return done; }
     if (request === 3) { deliveredContext = JSON.stringify(context); return done; }
     throw new Error(`Unexpected extra model request ${request}`);
   });
@@ -85,29 +111,6 @@ test("real Pi delivers a busy cron firing as one boundary continuation without q
   assert.equal(notices[0].details.run_index, 1);
   assert.match(deliveredContext, /起来喝水/);
   assert.equal(f.session.agent.hasQueuedMessages(), false);
-  await sleep(300);
+  await sleep(2000);
   assert.equal(f.requests(), 3, "no stale wake-ups after the main task settles");
-});
-
-test("real Pi wakes once for an idle cron firing and restores no stale follow-ups", async t => {
-  let deliveredContext = "";
-  const f = await fixture(t, async (request, context) => {
-    if (request === 1) return [tool("late", { description: "稍后提醒", prompt: "检查构建状态", delay_ms: 1200 })];
-    if (request > 3) throw new Error(`Unexpected request ${request}`);
-    if (request === 3) deliveredContext = JSON.stringify(context);
-    return done;
-  });
-  await f.session.prompt("schedule a reminder");
-  assert.equal(f.requests(), 2);
-  const deadline = Date.now() + 6000;
-  while (f.settlements() < 2 && Date.now() < deadline) await sleep(20);
-  assert.equal(f.settlements(), 2);
-  assert.deepEqual(f.errors, []);
-  assert.equal(f.requests(), 3, "idle firing wakes the agent exactly once");
-  const notices = f.session.messages.filter((message: any) => message.customType === "cron") as any[];
-  assert.equal(notices.length, 1);
-  assert.equal(notices[0].details.kind, "fired");
-  assert.match(notices[0].content, /检查构建状态/);
-  assert.match(deliveredContext, /检查构建状态/);
-  assert.equal(f.session.agent.hasQueuedMessages(), false);
-});
+}, { timeout: 150000 });

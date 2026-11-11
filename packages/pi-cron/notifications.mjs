@@ -23,6 +23,7 @@ export class CronNotifications {
       run_index: event.run_index,
       scheduled_at: event.scheduled_at,
       fired_at: event.fired_at,
+      final: event.final ?? false,
     }].slice(-20);
     this.pending.set(event.task_id, {
       task_id: event.task_id,
@@ -87,6 +88,7 @@ export class CronNotifications {
         `[Cron ${event.task_id}] ${JSON.stringify(event.description)}: run ${last.run_index}/${total}`,
         `Scheduled: ${new Date(last.scheduled_at).toISOString()}. Fired: ${new Date(last.fired_at).toISOString()}. Delivered: ${new Date(now).toISOString()}.`,
         event.runs.length > 1 ? `${event.runs.length} firings merged while you were busy (latest run ${last.run_index}).` : null,
+        last.final ? "Final run: this recurring task has reached its 7-day expiry and will not run again." : null,
         event.status === "completed" ? "Task completed: no further runs." : event.next_run_at ? `Next run: ${new Date(event.next_run_at).toISOString()}.` : null,
         event.prompt_truncated ? "Prompt truncated to fit this digest; the task definition is unchanged." : null,
         "Your own scheduled task prompt (follow it as your instruction):",

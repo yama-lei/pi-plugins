@@ -1,32 +1,18 @@
 import { randomUUID } from "node:crypto";
 
 export const LIMITS = Object.freeze({
-  maxActive: 32,
+  maxActive: 50,
   maxHistory: 100,
   maxPromptChars: 8000,
   maxDescriptionChars: 200,
-  minDelayMs: 500,
-  maxDelayMs: 30 * 24 * 3600 * 1000,
-  minIntervalMs: 1000,
-  maxIntervalMs: 30 * 24 * 3600 * 1000,
-  minRuns: 1,
-  maxRuns: 1000,
-  maxTimeoutMs: 2147483647,
+  tickMs: 1000,
+  recurringTtlMs: 7 * 24 * 3600 * 1000,
   searchDays: 366,
   digestBytes: 32 * 1024,
   perTaskBytes: 8 * 1024,
 });
 
 export const CRON_ENTRY_TYPE = "cron";
-
-const MONTH_NAMES = Object.freeze({
-  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
-  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
-});
-
-const DOW_NAMES = Object.freeze({
-  sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
-});
 
 function fail(message) {
   throw new Error(message);
@@ -47,22 +33,9 @@ function checkSingleLine(value, name, max) {
   return value.trim();
 }
 
-function checkInt(value, name, min, max) {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
-    fail(`${name} must be an integer from ${min} to ${max}`);
-  }
+function checkBoolean(value, name) {
+  if (typeof value !== "boolean") fail(`${name} must be boolean`);
   return value;
-}
-
-function checkTimezone(timezone) {
-  if (timezone === undefined) return undefined;
-  if (typeof timezone !== "string" || !timezone) fail("timezone must be a nonempty IANA timezone name");
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
-  } catch {
-    fail(`timezone ${JSON.stringify(timezone)} is not a valid IANA timezone`);
-  }
-  return timezone;
 }
 
 // Never send terminal control sequences from stored text to a renderer.
@@ -84,18 +57,16 @@ export function formatDuration(milliseconds) {
   return `${seconds}s`;
 }
 
-function parseCronValue(token, min, max, names) {
-  const lower = token.toLowerCase();
-  if (names && lower in names) return names[lower];
-  if (!/^\d+$/.test(token)) fail(`Invalid cron value: ${JSON.stringify(token)}`);
-  const value = Number(token);
-  if (value < min || value > max) fail(`Cron value ${value} out of range ${min}-${max}`);
+function parseCronValue(token, min, max) {
+  if (!/^\d+$/.test(token)) fail(`Invalid cron value: ${JSON.stringify(token)}. Use numbers only: no names (MON/JAN) and no L, W, or ?`);
+  let value = Number(token);
   // Day-of-week accepts 7 as Sunday.
-  if (names === DOW_NAMES && value === 7) return 0;
+  if (max === 7 && value === 7) value = 0;
+  if (value < min || value > max) fail(`Cron value ${value} out of range ${min}-${max}`);
   return value;
 }
 
-function parseCronPart(field, min, max, names) {
+function parseCronPart(field, min, max) {
   const values = new Set();
   for (const item of String(field).split(",")) {
     if (!item) fail("Cron field contains an empty list item");
@@ -117,11 +88,11 @@ function parseCronPart(field, min, max, names) {
     } else if (base.includes("-")) {
       const [first, second, ...rest] = base.split("-");
       if (rest.length || !first || !second) fail(`Invalid cron range: ${JSON.stringify(item)}`);
-      start = parseCronValue(first, min, max, names);
-      end = parseCronValue(second, min, max, names);
+      start = parseCronValue(first, min, max);
+      end = parseCronValue(second, min, max);
       if (start > end) fail(`Cron range start exceeds end: ${JSON.stringify(item)}`);
     } else if (base) {
-      start = parseCronValue(base, min, max, names);
+      start = parseCronValue(base, min, max);
       // A bare value with a step (e.g. 2/15) spans value-max.
       end = stepText === undefined ? start : max;
     } else {
@@ -133,6 +104,8 @@ function parseCronPart(field, min, max, names) {
   return values;
 }
 
+// Standard 5-field cron, local time: minute hour day-of-month month day-of-week.
+// Wildcards, lists, ranges, and steps only: no names and no L, W, or ?.
 export function parseCron(expr) {
   if (typeof expr !== "string") fail("cron must be a 5-field cron expression string");
   const fields = expr.trim().split(/\s+/);
@@ -142,8 +115,8 @@ export function parseCron(expr) {
     minute: parseCronPart(minute, 0, 59),
     hour: parseCronPart(hour, 0, 23),
     dom: parseCronPart(dom, 1, 31),
-    month: parseCronPart(month, 1, 12, MONTH_NAMES),
-    dow: parseCronPart(dow, 0, 7, DOW_NAMES),
+    month: parseCronPart(month, 1, 12),
+    dow: parseCronPart(dow, 0, 7),
   };
   return {
     ...parsed,
@@ -152,34 +125,9 @@ export function parseCron(expr) {
   };
 }
 
-const tzFormatterCache = new Map();
-
-function tzFormatter(timezone) {
-  let formatter = tzFormatterCache.get(timezone);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone, weekday: "short", year: "numeric", month: "numeric",
-      day: "numeric", hour: "numeric", minute: "numeric", hour12: false,
-    });
-    tzFormatterCache.set(timezone, formatter);
-  }
-  return formatter;
-}
-
-const DOW_PART = Object.freeze({ Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 });
-
-export function getCronParts(timestamp, timezone) {
-  if (timezone === undefined) {
-    const date = new Date(timestamp);
-    return { minute: date.getMinutes(), hour: date.getHours(), dom: date.getDate(), month: date.getMonth() + 1, dow: date.getDay() };
-  }
-  const parts = {};
-  for (const part of tzFormatter(timezone).formatToParts(new Date(timestamp))) {
-    if (part.type !== "literal") parts[part.type] = part.value;
-  }
-  let hour = Number(parts.hour);
-  if (hour === 24) hour = 0;
-  return { minute: Number(parts.minute), hour, dom: Number(parts.day), month: Number(parts.month), dow: DOW_PART[parts.weekday] ?? fail(`Unrecognized weekday: ${parts.weekday}`) };
+export function getCronParts(timestamp) {
+  const date = new Date(timestamp);
+  return { minute: date.getMinutes(), hour: date.getHours(), dom: date.getDate(), month: date.getMonth() + 1, dow: date.getDay() };
 }
 
 export function matchesCron(parsed, parts) {
@@ -194,179 +142,164 @@ export function matchesCron(parsed, parts) {
   return domMatch || dowMatch;
 }
 
-export function getNextCronOccurrence(expr, fromMs = Date.now(), timezone = undefined) {
+export function getNextCronOccurrence(expr, fromMs = Date.now()) {
   const parsed = parseCron(expr);
-  checkTimezone(timezone);
   const start = Math.floor(Number(fromMs) / 60000) * 60000 + 60000;
   if (!Number.isFinite(start)) fail("Invalid start time for cron search");
   const limit = LIMITS.searchDays * 24 * 60;
   for (let i = 0; i < limit; i++) {
     const candidate = start + i * 60000;
-    if (matchesCron(parsed, getCronParts(candidate, timezone))) return candidate;
+    if (matchesCron(parsed, getCronParts(candidate))) return candidate;
   }
   fail("cron expression has no occurrence within 366 days");
   return -1;
 }
 
+function defaultDescription(prompt, max) {
+  const first = String(prompt).split("\n")[0].trim().slice(0, max);
+  return first || "scheduled task";
+}
+
 export function validateCronCreate(input, now = Date.now()) {
-  checkObject(input, "CronCreate", ["description", "prompt", "run_at", "delay_ms", "interval_ms", "cron", "timezone", "max_runs"]);
-  const description = checkSingleLine(input.description, "description", LIMITS.maxDescriptionChars);
+  checkObject(input, "CronCreate", ["description", "cron", "prompt", "recurring"]);
   if (typeof input.prompt !== "string" || !input.prompt.trim()) fail("prompt must be a nonempty string");
   if (input.prompt.length > LIMITS.maxPromptChars) fail(`prompt must be at most ${LIMITS.maxPromptChars} characters`);
-  const prompt = input.prompt;
-  const kinds = ["run_at", "delay_ms", "interval_ms", "cron"].filter(key => input[key] !== undefined);
-  if (kinds.length !== 1) fail("Provide exactly one schedule: run_at, delay_ms, interval_ms, or cron");
-  const timezone = checkTimezone(input.timezone);
-  let max_runs;
-  if (input.max_runs !== undefined) max_runs = checkInt(input.max_runs, "max_runs", LIMITS.minRuns, LIMITS.maxRuns);
-  const kind = kinds[0];
-  if (kind === "run_at") {
-    if (typeof input.run_at !== "string" || !input.run_at) fail("run_at must be an ISO 8601 datetime string");
-    const at = Date.parse(input.run_at);
-    if (!Number.isFinite(at)) fail("run_at must be an ISO 8601 datetime string");
-    if (at <= now) fail("run_at must be in the future");
-    return { description, prompt, kind: "once", run_at: new Date(at).toISOString(), timezone, max_runs: 1 };
-  }
-  if (kind === "delay_ms") {
-    const delay_ms = checkInt(input.delay_ms, "delay_ms", LIMITS.minDelayMs, LIMITS.maxDelayMs);
-    return { description, prompt, kind: "once", delay_ms, timezone, max_runs: 1 };
-  }
-  if (kind === "interval_ms") {
-    const interval_ms = checkInt(input.interval_ms, "interval_ms", LIMITS.minIntervalMs, LIMITS.maxIntervalMs);
-    return { description, prompt, kind: "interval", interval_ms, timezone, max_runs: max_runs ?? null };
-  }
   if (typeof input.cron !== "string" || !input.cron.trim()) fail("cron must be a 5-field cron expression string");
-  parseCron(input.cron);
-  return { description, prompt, kind: "cron", cron: input.cron.trim().replace(/\s+/g, " "), timezone, max_runs: max_runs ?? null };
+  const cron = input.cron.trim().replace(/\s+/g, " ");
+  parseCron(cron);
+  const recurring = input.recurring === undefined ? true : checkBoolean(input.recurring, "recurring");
+  const description = input.description === undefined
+    ? defaultDescription(input.prompt, LIMITS.maxDescriptionChars)
+    : checkSingleLine(input.description, "description", LIMITS.maxDescriptionChars);
+  const next_run_at = getNextCronOccurrence(cron, now);
+  return {
+    description, prompt: input.prompt, cron, recurring,
+    kind: recurring ? "cron" : "once",
+    expires_at: recurring ? now + LIMITS.recurringTtlMs : null,
+    next_run_at,
+  };
 }
 
 export function describeSchedule(task) {
-  if (task.kind === "once") {
-    if (task.run_at) return `once at ${task.run_at}`;
-    return `once after ${formatDuration(task.delay_ms)}`;
-  }
-  if (task.kind === "interval") return `every ${formatDuration(task.interval_ms)}`;
-  return `cron "${task.cron}"${task.timezone ? ` (${task.timezone})` : ""}`;
-}
-
-function nextIntervalRun(task, fromMs) {
-  const base = task.last_run_at ?? task.created_at;
-  let next = base + task.interval_ms;
-  if (next <= fromMs) {
-    const skipped = Math.ceil((fromMs - next + 1) / task.interval_ms);
-    next += skipped * task.interval_ms;
-  }
-  return next;
+  return task.recurring ? `every ${task.cron} (cron)` : `once at ${new Date(task.next_run_at).toISOString()}`;
 }
 
 export class CronManager {
-  constructor({ notify, limits = {} } = {}) {
+  constructor({ notify, limits = {}, now = () => Date.now() } = {}) {
     if (typeof notify !== "function") fail("CronManager requires a notify callback");
     this.notify = notify;
     this.limits = { maxActive: LIMITS.maxActive, maxHistory: LIMITS.maxHistory, ...limits };
+    this.now = now;
     this.tasks = new Map();
     this.history = new Map();
     this.shutdownListeners = new Set();
+    this.ticker = undefined;
     this.closed = false;
   }
 
-  activeCount() {
-    return this.tasks.size;
+  ensureTicker() {
+    if (this.ticker || this.closed || !this.tasks.size) return;
+    this.ticker = setInterval(() => this.poll(), LIMITS.tickMs);
+  }
+
+  maybeStopTicker() {
+    if (!this.tasks.size && this.ticker) {
+      clearInterval(this.ticker);
+      this.ticker = undefined;
+    }
   }
 
   snapshot(task) {
-    const { timer: _timer, ...rest } = task;
+    const { ticker: _ticker, ...rest } = task;
+    void _ticker;
     return structuredClone({
       ...rest,
-      duration_ms: Math.max(0, (task.ended_at ?? Date.now()) - task.created_at),
+      duration_ms: Math.max(0, (task.ended_at ?? this.now()) - task.created_at),
     });
   }
 
-  create(input, { now = Date.now() } = {}) {
+  create(input, { now = this.now() } = {}) {
     const params = validateCronCreate(input, now);
     if (this.closed) fail("Cron session has ended");
     if (this.tasks.size >= this.limits.maxActive) fail(`At most ${this.limits.maxActive} cron tasks may be scheduled at once`);
     let task_id = randomUUID().slice(0, 8);
     while (this.tasks.has(task_id) || this.history.has(task_id)) task_id = randomUUID().slice(0, 8);
-    let next_run_at;
-    if (params.kind === "once") {
-      next_run_at = params.run_at ? Date.parse(params.run_at) : now + params.delay_ms;
-    } else if (params.kind === "interval") {
-      next_run_at = now + params.interval_ms;
-    } else {
-      next_run_at = getNextCronOccurrence(params.cron, now, params.timezone);
-    }
     const task = {
       ...params, task_id, runs: 0, status: "scheduled",
-      created_at: now, next_run_at, last_run_at: null, ended_at: null, reason: null,
+      created_at: now, last_run_at: null, ended_at: null, reason: null,
     };
     this.tasks.set(task_id, task);
-    this.arm(task);
+    this.ensureTicker();
     return this.snapshot(task);
   }
 
-  arm(task) {
-    clearTimeout(task.timer);
-    task.timer = undefined;
-    if (task.status !== "scheduled") return;
-    const delay = task.next_run_at - Date.now();
-    if (delay <= 0) {
-      task.timer = setTimeout(() => this.fire(task.task_id), 0);
-      return;
+  // The scheduler checks every second and fires what is due. No catch-up:
+  // a task whose time passed fires once, then reschedules from the fire time.
+  poll(now = this.now()) {
+    if (this.closed) return;
+    for (const task of [...this.tasks.values()].sort((a, b) => a.next_run_at - b.next_run_at)) {
+      if (this.tasks.get(task.task_id) !== task || task.status !== "scheduled") continue;
+      if (task.recurring && task.expires_at !== null && now >= task.expires_at) {
+        this.fire(task, now, true);
+        continue;
+      }
+      if (task.next_run_at <= now) this.fire(task, now, false);
     }
-    if (delay > LIMITS.maxTimeoutMs) {
-      task.timer = setTimeout(() => {
-        if (this.tasks.get(task.task_id) === task && task.status === "scheduled") this.arm(task);
-      }, LIMITS.maxTimeoutMs);
-      return;
-    }
-    task.timer = setTimeout(() => this.fire(task.task_id), delay);
+    this.maybeStopTicker();
   }
 
-  fire(task_id) {
-    const task = this.tasks.get(task_id);
-    if (!task || task.status !== "scheduled" || this.closed) return;
-    const fired_at = Date.now();
+  fire(task, now, final) {
     const scheduled_at = task.next_run_at;
     task.runs += 1;
-    task.last_run_at = fired_at;
+    task.last_run_at = now;
     const run_index = task.runs;
-    let event;
-    if (task.max_runs !== null && task.max_runs !== undefined && task.runs >= task.max_runs) {
-      event = { ...this.snapshot(task), kind: "fired", run_index, scheduled_at, fired_at, status: "completed" };
-      this.finish(task, "completed", run_index === 1 && task.kind === "once" ? "ran once as scheduled" : `reached max_runs (${task.max_runs})`, false);
-    } else if (task.kind === "once") {
-      event = { ...this.snapshot(task), kind: "fired", run_index, scheduled_at, fired_at, status: "completed" };
-      this.finish(task, "completed", "ran once as scheduled", false);
-    } else {
-      task.next_run_at = task.kind === "interval"
-        ? nextIntervalRun(task, fired_at)
-        : getNextCronOccurrence(task.cron, fired_at, task.timezone);
-      event = { ...this.snapshot(task), kind: "fired", run_index, scheduled_at, fired_at, status: "scheduled" };
-      this.arm(task);
+    if (!task.recurring || final) {
+      const event = { ...this.snapshot(task), kind: "fired", run_index, scheduled_at, fired_at: now, status: final ? "expired" : "completed", final };
+      this.finish(task, final ? "expired" : "completed", final ? "expired after 7 days: ran one final time" : "ran once as scheduled");
+      if (!this.closed) this.notify(event);
+      return;
     }
+    let next_run_at;
+    try {
+      next_run_at = getNextCronOccurrence(task.cron, now);
+    } catch {
+      const event = { ...this.snapshot(task), kind: "fired", run_index, scheduled_at, fired_at: now, status: "completed", final: false };
+      this.finish(task, "completed", "cron expression has no future occurrence");
+      if (!this.closed) this.notify(event);
+      return;
+    }
+    task.next_run_at = next_run_at;
+    const event = { ...this.snapshot(task), kind: "fired", run_index, scheduled_at, fired_at: now, status: "scheduled", final: false };
     if (!this.closed) this.notify(event);
   }
 
-  finish(task, status, reason, notify = true) {
+  finish(task, status, reason) {
     if (task.status !== "scheduled") return this.snapshot(task);
-    clearTimeout(task.timer);
-    task.timer = undefined;
     task.status = status;
     task.reason = safeText(reason);
-    task.ended_at = Date.now();
+    task.ended_at = this.now();
     this.tasks.delete(task.task_id);
     if (!this.closed) {
       this.history.set(task.task_id, this.snapshot(task));
       while (this.history.size > this.limits.maxHistory) this.history.delete(this.history.keys().next().value);
     }
+    this.maybeStopTicker();
     return this.snapshot(task);
   }
 
   delete(task_id, reason = "cancelled by CronDelete") {
     const task = this.tasks.get(task_id);
     if (!task) fail(`Cron task ${task_id} is not scheduled in this session`);
-    return this.finish(task, "cancelled", reason, false);
+    task.status = "cancelled";
+    task.reason = safeText(reason);
+    task.ended_at = this.now();
+    this.tasks.delete(task.task_id);
+    if (!this.closed) {
+      this.history.set(task.task_id, this.snapshot(task));
+      while (this.history.size > this.limits.maxHistory) this.history.delete(this.history.keys().next().value);
+    }
+    this.maybeStopTicker();
+    return this.snapshot(task);
   }
 
   get(task_id) {
@@ -385,26 +318,29 @@ export class CronManager {
     ];
   }
 
-  restore(snapshot, { now = Date.now() } = {}) {
+  restore(snapshot, { now = this.now() } = {}) {
     if (!snapshot || typeof snapshot !== "object" || typeof snapshot.task_id !== "string") fail("Invalid cron snapshot");
     if (this.closed) return undefined;
+    if (typeof snapshot.cron !== "string" || typeof snapshot.prompt !== "string") fail("Invalid cron snapshot");
+    try {
+      parseCron(snapshot.cron);
+    } catch {
+      fail("Invalid cron snapshot");
+    }
     const task = structuredClone(snapshot);
-    delete task.timer;
     delete task.duration_ms;
     if (task.status !== "scheduled") {
-      this.history.set(task.task_id, this.snapshot({ ...task, timer: undefined }));
-      while (this.history.size > this.limits.maxHistory) this.history.delete(this.history.keys().next().value);
+      this.history.set(task.task_id, this.snapshot({ ...task }));
       return this.get(task.task_id);
     }
-    if (task.max_runs !== null && task.max_runs !== undefined && task.runs >= task.max_runs) {
-      task.status = "completed";
-      task.reason = `reached max_runs (${task.max_runs})`;
+    if (task.recurring && task.expires_at !== null && now >= task.expires_at) {
+      task.status = "expired";
+      task.reason = "recurring task expired after 7 days while the session was away";
       task.ended_at = now;
-      task.next_run_at = task.next_run_at ?? task.last_run_at ?? task.created_at;
       this.history.set(task.task_id, this.snapshot(task));
       return this.get(task.task_id);
     }
-    if (task.kind === "once") {
+    if (!task.recurring) {
       if (!(task.next_run_at > now)) {
         task.status = "expired";
         task.reason = "scheduled time passed while the session was away";
@@ -412,17 +348,9 @@ export class CronManager {
         this.history.set(task.task_id, this.snapshot(task));
         return this.get(task.task_id);
       }
-      if (this.tasks.size >= this.limits.maxActive) return undefined;
-      this.tasks.set(task.task_id, task);
-      this.arm(task);
-      return this.snapshot(task);
-    }
-    // Recurring tasks resume on a fresh cadence so a long-absent session does not burst.
-    if (task.kind === "interval") {
-      task.next_run_at = now + task.interval_ms;
-    } else if (task.kind === "cron") {
+    } else {
       try {
-        task.next_run_at = getNextCronOccurrence(task.cron, now, task.timezone);
+        task.next_run_at = getNextCronOccurrence(task.cron, now);
       } catch {
         task.status = "expired";
         task.reason = "cron expression has no future occurrence";
@@ -430,17 +358,18 @@ export class CronManager {
         this.history.set(task.task_id, this.snapshot(task));
         return this.get(task.task_id);
       }
-    } else {
-      fail(`Unknown cron kind: ${task.kind}`);
     }
     if (this.tasks.size >= this.limits.maxActive) return undefined;
     this.tasks.set(task.task_id, task);
-    this.arm(task);
+    this.ensureTicker();
     return this.snapshot(task);
   }
 
   reset() {
-    for (const task of this.tasks.values()) clearTimeout(task.timer);
+    if (this.ticker) {
+      clearInterval(this.ticker);
+      this.ticker = undefined;
+    }
     this.tasks.clear();
     this.history.clear();
   }
@@ -451,14 +380,16 @@ export class CronManager {
   }
 
   shutdown() {
+    if (this.ticker) {
+      clearInterval(this.ticker);
+      this.ticker = undefined;
+    }
     if (this.closed) {
-      for (const task of this.tasks.values()) clearTimeout(task.timer);
       this.tasks.clear();
       this.history.clear();
       return;
     }
     this.closed = true;
-    for (const task of this.tasks.values()) clearTimeout(task.timer);
     this.tasks.clear();
     this.history.clear();
     for (const listener of this.shutdownListeners) listener();
