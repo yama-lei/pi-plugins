@@ -10,6 +10,7 @@ You can also find some awesome pi/dsh plugins in my star list [Pi&&Dsh Plugins](
 | `pi-better-ai` | 增强 AI 认证、模型发现与 Provider → Models 选择 | [packages/pi-better-ai/README.md](packages/pi-better-ai/README.md) |
 | `pi-monitor` | 持续监听命令输出 / WebSocket，并把事件批量送入对话 | [packages/pi-monitor/README.md](packages/pi-monitor/README.md) |
 | `pi-subagent` | 可观察、持久化的 tmux 子代理（基于上游 earendil-works/pi-subagent 二开） | [packages/pi-subagent/README.md](packages/pi-subagent/README.md) |
+| `pi-cron` | 会话级定时唤醒：`CronCreate` / `CronList` / `CronDelete`，`--resume` 未过期可恢复 | [packages/pi-cron/README.md](packages/pi-cron/README.md) |
 | `pi-skill-foundations` | 基础 skills：`agents-md`、`communication`、`skill-creator`（源自 howaboua/pi-skill-foundations） | [packages/pi-skill-foundations/README.md](packages/pi-skill-foundations/README.md) |
 
 ## Development
